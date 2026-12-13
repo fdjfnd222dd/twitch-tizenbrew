@@ -64,7 +64,7 @@ function crearTwitch() {
   return tw;
 }
 
-function cargar(tw, hostname = 'samsung.tv.twitch.tv') {
+function cargar(tw, hostname = 'samsung.tv.twitch.tv', extra = {}) {
   const consola = [];
   class XHRFalso {
     open(metodo, url) { this.metodo = metodo; this.url = url; this.readyState = 1; }
@@ -85,6 +85,7 @@ function cargar(tw, hostname = 'samsung.tv.twitch.tv') {
   ventana.window = ventana;
   ventana.top = ventana;
   ventana.location = { hostname };
+  Object.assign(ventana, extra);
   vm.createContext(ventana);
   vm.runInContext(CODIGO, ventana);
   return { ventana, consola };
@@ -121,13 +122,13 @@ test('sin anuncios, la lista pasa igual (misma numeración y trozos)', async () 
   assert.ok(t.every((x) => x.url.includes('principal-k')));
 });
 
-test('con un anuncio al empezar, se ve por popout; luego se sigue por popout sin saltos', async () => {
+test('con un anuncio al empezar, se ve por site; luego se sigue por site sin saltos', async () => {
   const tw = crearTwitch();
   tw.anuncios.principal = [15, 30];
   const { ventana, consola } = cargar(tw);
   await pedir(ventana, USHER);
   const a = trozos(await pedir(ventana, MEDIA));
-  assert.ok(a.every((x) => x.url.includes('popout-k')), JSON.stringify(a));
+  assert.ok(a.every((x) => x.url.includes('site-k')), JSON.stringify(a));
   assert.ok(!(await pedir(ventana, MEDIA)).includes('stitched'));
   tw.ahora = 23;
   const b = trozos(await pedir(ventana, MEDIA));
@@ -135,24 +136,24 @@ test('con un anuncio al empezar, se ve por popout; luego se sigue por popout sin
   const k20a = a.find((x) => x.url.endsWith('k20.ts')).sn;
   const k20b = b.find((x) => x.url.endsWith('k20.ts')).sn;
   assert.equal(k20a, k20b);
-  assert.ok(consola.some((l) => l.includes('popout')));
+  assert.ok(consola.some((l) => l.includes('se ve por site/web')));
 });
 
-test('si popout también trae anuncios y la normal ya no, se vuelve a la normal con su costura y la numeración seguida', async () => {
+test('si site también trae anuncios y la normal ya no, se vuelve a la normal con su costura y la numeración seguida', async () => {
   const tw = crearTwitch();
   tw.anuncios.principal = [18, 21];
   const { ventana } = cargar(tw);
   await pedir(ventana, USHER);
   const a = trozos(await pedir(ventana, MEDIA));
-  assert.ok(a.some((x) => x.url.includes('popout')));
+  assert.ok(a.some((x) => x.url.includes('site')));
   tw.ahora = 26;
-  tw.anuncios.popout = [24, 40];
+  tw.anuncios.site = [24, 40];
   const b = trozos(await pedir(ventana, MEDIA));
   const ultimoPopout = a[a.length - 1];
   const primeroNormal = b.find((x) => x.url.includes('principal'));
   assert.ok(!b.some((x) => x.url.includes('-ad.ts')), JSON.stringify(b));
   assert.ok(primeroNormal, JSON.stringify(b));
-  // Números seguidos por la hora: el k24 de la normal va justo detrás del k23 de popout.
+  // Números seguidos por la hora: el k21 de la normal va justo detrás del k20 de site.
   assert.ok(primeroNormal.url.endsWith('principal-k21.ts'), JSON.stringify(b));
   assert.equal(primeroNormal.sn, ultimoPopout.sn + 1);
   assert.equal(primeroNormal.cc, ultimoPopout.cc + 1, 'hace falta una costura (DISCONTINUITY) en el cambio');
@@ -239,15 +240,46 @@ test('vídeos: fuera los trozos «Amazon», y los trozos sin título se quedan',
   assert.equal(limpio, tw.vod);
 });
 
-test('el token de reserva sale con las cabeceras de la app (su Client-Id y su sesión)', async () => {
+test('el token de reserva sale sin sesión: Client-Id de la app, sin Authorization ni Client-Integrity, X-Device-Id propio', async () => {
   const tw = crearTwitch();
   tw.anuncios.principal = [0, 100];
+  const cabeceras = [];
+  const fetchTw = tw.fetch;
+  tw.fetch = async (url, o = {}) => {
+    if (url === 'https://gql.twitch.tv/gql' && JSON.parse(o.body).variables) cabeceras.push(o.headers);
+    return fetchTw(url, o);
+  };
   const { ventana } = cargar(tw);
-  await ventana.fetch('https://gql.twitch.tv/gql', { method: 'POST', headers: { 'Client-Id': 'cliente-tv', 'Authorization': 'OAuth abc', 'X-Device-Id': 'dev1' }, body: '{}' });
+  await ventana.fetch('https://gql.twitch.tv/gql', { method: 'POST', headers: { 'Client-Id': 'cliente-tv', 'Authorization': 'OAuth abc', 'X-Device-Id': 'dev1', 'Client-Integrity': 'ci' }, body: '{}' });
   await pedir(ventana, USHER);
   await pedir(ventana, MEDIA);
-  assert.equal(tw.ultimasCabeceras['Client-Id'], 'cliente-tv');
-  assert.equal(tw.ultimasCabeceras['Authorization'], 'OAuth abc');
+  assert.ok(cabeceras.length >= 2, 'precarga y reservas');
+  for (const c of cabeceras) {
+    assert.equal(c['Client-Id'], 'cliente-tv');
+    assert.equal(c['Authorization'], undefined);
+    assert.equal(c['Client-Integrity'], undefined);
+    assert.match(c['X-Device-Id'], /^[0-9a-f]{32}$/);
+    assert.notEqual(c['X-Device-Id'], 'dev1');
+  }
+  assert.equal(new Set(cabeceras.map((c) => c['X-Device-Id'])).size, 1, 'un X-Device-Id por página');
+  // La maestra de reserva va con una consulta nueva: sin los ids de la sesión de la app.
+  const reserva = tw.peticiones.find((u) => u.includes('sig-site'));
+  assert.ok(reserva && !reserva.includes('player_type=pulsar') && reserva.includes('allow_source=true'), reserva);
+});
+
+test('al cargar la maestra se precargan la primera reserva y autoplay; las reservas se piden a la vez', async () => {
+  const tw = crearTwitch();
+  const { ventana } = cargar(tw);
+  await pedir(ventana, USHER);
+  await new Promise((r) => setTimeout(r, 0));
+  const maestras = () => tw.peticiones.filter((u) => u.includes('usher.ttvnw.net') && !u.includes('sig-principal'));
+  assert.deepEqual(maestras().map((u) => new URLSearchParams(u.split('?')[1]).get('platform')), ['web', 'android']);
+  for (const f of ['principal', 'site', 'popout']) tw.anuncios[f] = [0, 100];
+  const texto = await pedir(ventana, MEDIA);
+  assert.ok(/mobile_web-k/.test(texto), texto);
+  // Precargadas: no se vuelven a pedir.
+  assert.equal(maestras().filter((u) => u.includes('sig-site') && u.includes('platform=web')).length, 1);
+  assert.equal(maestras().filter((u) => u.includes('sig-autoplay')).length, 1);
 });
 
 test('una lista real de Twitch con anuncio al empezar (como la del 9-11): se ve la reserva y sin rastro del anuncio', async () => {
@@ -278,7 +310,7 @@ test('una lista real de Twitch con anuncio al empezar (como la del 9-11): se ve 
   const texto = await pedir(ventana, MEDIA);
   assert.ok(!/Amazon|stitched|quartile|trigger|X-TV-TWITCH-AD/.test(texto), texto);
   assert.ok(texto.includes('X-TV-TWITCH-STREAM-SOURCE="live"'));
-  assert.ok(/popout-k20/.test(texto));
+  assert.ok(/site-k20/.test(texto));
   assert.ok(!texto.includes('#EXT-X-DISCONTINUITY\n'), 'sin costuras en la primera lista');
 });
 
@@ -300,4 +332,69 @@ test('on samsung.tv.twitch.tv the bundle hooks fetch once and installs the polyf
   const hooked = ventana.fetch;
   vm.runInContext(CODIGO, ventana);
   assert.equal(ventana.fetch, hooked, 'second run is a no-op');
+});
+
+// A fake page for the remote-key shim: window capture listeners and a focused element that records events.
+function paginaFalsa(extra = {}) {
+  const oyentes = [];
+  const recibidos = [];
+  const video = { paused: false, ended: false };
+  const foco = { dispatchEvent: (e) => { recibidos.push(e); for (const o of oyentes) if (o.tipo === e.type) o.fn(e); return true; } };
+  class KeyboardEvent {
+    constructor(type, init) { this.type = type; this.key = init.key; this.code = init.code; this.bubbles = init.bubbles; this.keyCode = 0; }
+  }
+  // Like Chromium: keyCode is a read-only getter on the prototype, so the init dict alone can't set it.
+  Object.defineProperty(KeyboardEvent.prototype, 'keyCode', { get() { return 0; }, set() {}, configurable: true });
+  const entorno = {
+    addEventListener: (tipo, fn, captura) => oyentes.push({ tipo, fn, captura }),
+    document: { activeElement: foco, querySelector: (s) => (s === 'video' ? video : null) },
+    KeyboardEvent,
+    ...extra,
+  };
+  const tecla = (type, keyCode) => {
+    const e = { type, keyCode, prevented: false, stopped: false, preventDefault() { this.prevented = true; }, stopImmediatePropagation() { this.stopped = true; } };
+    for (const o of oyentes) if (o.tipo === type) o.fn(e);
+    return e;
+  };
+  return { entorno, oyentes, recibidos, video, tecla };
+}
+
+test('Back (10009) without tizen.tvinputdevice becomes one Escape (keyCode 27), on keydown and keyup', () => {
+  const p = paginaFalsa();
+  cargar(crearTwitch(), 'samsung.tv.twitch.tv', p.entorno);
+  assert.ok(p.oyentes.length >= 2 && p.oyentes.every((o) => o.captura === true));
+  const abajo = p.tecla('keydown', 10009);
+  assert.ok(abajo.prevented && abajo.stopped);
+  assert.equal(p.recibidos.length, 1, 'exactly one synthetic event (it re-enters the listener, nothing more)');
+  assert.equal(p.recibidos[0].type, 'keydown');
+  assert.equal(p.recibidos[0].key, 'Escape');
+  assert.equal(p.recibidos[0].code, 'Escape');
+  assert.equal(p.recibidos[0].keyCode, 27);
+  assert.equal(p.recibidos[0].which, 27);
+  p.tecla('keyup', 10009);
+  assert.equal(p.recibidos.length, 2);
+  assert.equal(p.recibidos[1].type, 'keyup');
+  assert.equal(p.recibidos[1].key, 'Escape');
+  // Other keys pass through untouched.
+  const ok = p.tecla('keydown', 13);
+  assert.ok(!ok.prevented);
+  assert.equal(p.recibidos.length, 2);
+});
+
+test('Play/Pause (10252) becomes PauseTV (19) while playing, PlayTV (415) while paused', () => {
+  const p = paginaFalsa();
+  cargar(crearTwitch(), 'samsung.tv.twitch.tv', p.entorno);
+  p.tecla('keydown', 10252);
+  p.video.paused = true;
+  p.tecla('keydown', 10252);
+  p.tecla('keyup', 10252);
+  assert.deepEqual(p.recibidos.map((e) => [e.key, e.keyCode]), [['PauseTV', 19], ['PlayTV', 415]]);
+});
+
+test('with tizen.tvinputdevice the app handles Back itself: the shim passes it through', () => {
+  const p = paginaFalsa({ tizen: { tvinputdevice: {} } });
+  cargar(crearTwitch(), 'samsung.tv.twitch.tv', p.entorno);
+  const e = p.tecla('keydown', 10009);
+  assert.ok(!e.prevented && !e.stopped);
+  assert.equal(p.recibidos.length, 0);
 });

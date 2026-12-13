@@ -1,7 +1,7 @@
 {
   "name": "twitch-tizenbrew",
   "appName": "Twitch (ad-free)",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "TizenBrew module: Twitch's own Samsung TV web app with live ads swapped out or stripped.",
   "packageType": "mods",
   "websiteURL": "https://samsung.tv.twitch.tv/",

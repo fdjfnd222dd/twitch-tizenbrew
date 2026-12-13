@@ -31,6 +31,15 @@ function chromePath() {
     const plan = JSON.parse(process.env.PRUEBA);
     await context.addInitScript({ content: `window.__pruebaPendiente = ${JSON.stringify(plan)};` });
   }
+  // Stalls: count the video's 'waiting' events and the time from each one until it plays again.
+  // Media events don't bubble, so listen in the capture phase on document (catches videos created later).
+  await context.addInitScript({ content: `(() => {
+    const s = window.__stalls = { waiting: 0, ms: 0, since: 0 };
+    const end = () => { if (s.since) { s.ms += Date.now() - s.since; s.since = 0; } };
+    document.addEventListener('waiting', () => { s.waiting++; if (!s.since) s.since = Date.now(); }, true);
+    document.addEventListener('playing', end, true);
+    document.addEventListener('timeupdate', (e) => { if (e.target && e.target.readyState >= 3) end(); }, true);
+  })();` });
   if (!process.env.SIN_SCRIPT && !process.env.TARDE) await context.addInitScript({ content: BUNDLE });
   const page = await context.newPage();
   const messages = [];
@@ -60,6 +69,7 @@ function chromePath() {
     window.__twitchSinAnunciosPrueba = {};
     for (const k of Object.keys(p)) window.__twitchSinAnunciosPrueba[k] = now + p[k] * 1000;
   });
+  const stallsAtStart = await page.evaluate(() => { const s = window.__stalls; return s ? { waiting: s.waiting, ms: s.ms + (s.since ? Date.now() - s.since : 0) } : { waiting: 0, ms: 0 }; });
   const samples = [];
   for (let i = 0; i < seconds / 5; i++) {
     await page.waitForTimeout(5000);
@@ -77,13 +87,16 @@ function chromePath() {
     const c = window.__twitchSinAnunciosCanales || {};
     return Object.keys(c).map((k) => ({ channel: k, servidas: c[k].servidas, vistas: c[k].vistas, porFuente: c[k].porFuente, costuras: c[k].costuras, fuente: c[k].fuente }));
   });
+  const stallsEnd = await page.evaluate(() => { const s = window.__stalls; return s ? { waiting: s.waiting, ms: s.ms + (s.since ? Date.now() - s.since : 0) } : { waiting: 0, ms: 0 }; });
+  // Only the measured window counts (startup buffering and the cookie notice are left out).
+  const stalls = { waiting: stallsEnd.waiting - stallsAtStart.waiting, seconds: +((stallsEnd.ms - stallsAtStart.ms) / 1000).toFixed(1) };
   const times = samples.filter(Boolean).map((s) => s.t);
   const advancing = times.length >= 2 && times[times.length - 1] > times[0];
   console.log(JSON.stringify({
     engine: useChromium ? 'chromium' : 'firefox', inject: process.env.SIN_SCRIPT ? 'none' : process.env.TARDE ? 'late' : 'init',
-    url: page.url(), state, adsOnTheWire, samples, channels, log, messages: messages.slice(-25), playlists: [...new Set(playlists)].slice(0, 12),
+    url: page.url(), state, adsOnTheWire, stalls, samples, channels, log, messages: messages.slice(-25), playlists: [...new Set(playlists)].slice(0, 12),
   }, null, 1));
-  console.log(`SUMMARY video ${advancing ? 'advancing' : 'NOT advancing'} (${times[0]} -> ${times[times.length - 1]}), ${messages.filter((m) => m.includes('[Twitch sin anuncios]')).length} [Twitch sin anuncios] log lines`);
+  console.log(`SUMMARY video ${advancing ? 'advancing' : 'NOT advancing'} (${times[0]} -> ${times[times.length - 1]}), ${messages.filter((m) => m.includes('[Twitch sin anuncios]')).length} [Twitch sin anuncios] log lines, ${stalls.waiting} waiting events, ${stalls.seconds}s stalled`);
   await browser.close();
   process.exit(advancing ? 0 : 2);
 })().catch((e) => { console.error('FAILED', e); process.exit(1); });

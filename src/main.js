@@ -4,7 +4,7 @@ import { installBackShim } from './tv-shims.js';
 import { startAdblock } from './adblock.js';
 
 if (window.top === window && window.location && window.location.hostname === 'samsung.tv.twitch.tv' && !window.__tzTwitch) {
-  window.__tzTwitch = '1.0.0';
+  window.__tzTwitch = '1.0.1';
   installPolyfills();
   installBackShim();
   startAdblock();

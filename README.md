@@ -3,9 +3,13 @@
 A TizenBrew module that opens Twitch's own Samsung TV web app (`https://samsung.tv.twitch.tv/`) with live ads
 swapped out or stripped. Made for older Samsung TVs such as a 2020 TU7000 (Tizen 5.5, Chromium 69).
 
-When Twitch stitches an ad into a live playlist, the module asks for the same stream with another player type
-(popout, site, embed, mobile_web, then autoplay at 360p) and plays the clean one. If none is clean, it strips the
-ad segments. The ad-block code is vendored from [Riscooo/twitch-sin-anuncios](https://github.com/Riscooo/twitch-sin-anuncios)
+When Twitch stitches an ad into a live playlist, the module asks for the same stream with other player types
+(site on web and iOS, popout, mobile_web, embed, then autoplay at 360p), all at once and signed out (signed-in
+backups carry the same ads), and plays the first clean one in that order. If none is clean, it strips the ad
+segments. Your own stream request stays signed in.
+
+The remote's Back key is re-sent as Escape, because Twitch's Samsung key handler needs the `tizen` object that
+TizenBrew's mods page lacks. Play/Pause is re-sent as Play or Pause for the same reason. The ad-block code is vendored from [Riscooo/twitch-sin-anuncios](https://github.com/Riscooo/twitch-sin-anuncios)
 (MIT), based on the TwitchAdSolutions approach.
 
 ## Install on the TV

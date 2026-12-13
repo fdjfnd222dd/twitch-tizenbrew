@@ -33,14 +33,46 @@
   }
 
   // src/tv-shims.js
+  var BACK = 10009;
+  var PLAY_PAUSE = 10252;
+  function synthetic(type, key, keyCode) {
+    var ev = new KeyboardEvent(type, { key, code: key, bubbles: true, cancelable: true });
+    Object.defineProperty(ev, "keyCode", { get: function() {
+      return keyCode;
+    } });
+    Object.defineProperty(ev, "which", { get: function() {
+      return keyCode;
+    } });
+    return ev;
+  }
+  function videoPlaying() {
+    var v = document.querySelector && document.querySelector("video");
+    return !!(v && !v.paused && !v.ended);
+  }
   function installBackShim() {
-    if (typeof document === "undefined" || typeof window === "undefined") return;
-    if (window.tizen) return;
-    document.addEventListener("keydown", function(e) {
-      if (e.keyCode !== 10009) return;
-      var target = e.target || document;
-      target.dispatchEvent(new KeyboardEvent("keydown", { key: "GoBack", bubbles: true, cancelable: true }));
-    }, true);
+    if (typeof document === "undefined" || typeof window === "undefined" || !window.addEventListener) return;
+    if (window.__tzKeyShim) return;
+    window.__tzKeyShim = true;
+    var busy = false;
+    function onKey(e) {
+      if (busy) return;
+      if (e.keyCode !== BACK && e.keyCode !== PLAY_PAUSE) return;
+      if (window.tizen && window.tizen.tvinputdevice) return;
+      var out;
+      if (e.keyCode === BACK) out = synthetic(e.type, "Escape", 27);
+      else if (e.type === "keydown") out = videoPlaying() ? synthetic("keydown", "PauseTV", 19) : synthetic("keydown", "PlayTV", 415);
+      else return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      busy = true;
+      try {
+        (document.activeElement || document).dispatchEvent(out);
+      } finally {
+        busy = false;
+      }
+    }
+    window.addEventListener("keydown", onKey, true);
+    window.addEventListener("keyup", onKey, true);
   }
 
   // src/adblock.js
@@ -53,16 +85,47 @@
       var CLIENTE_TV = "ue6666qo983tsx6so1t0vnawi233wa";
       var HASH_TOKEN = "ed230aa1e33e07eebb8928504583da78a5173989fadfb1ac94be06a04f3cdbe9";
       var RESERVAS = [
-        { tipo: "popout", plataforma: "web" },
         { tipo: "site", plataforma: "web" },
-        { tipo: "embed", plataforma: "web" },
+        { tipo: "site", plataforma: "ios" },
+        { tipo: "popout", plataforma: "web" },
         { tipo: "mobile_web", plataforma: "web" },
+        { tipo: "embed", plataforma: "web" },
         { tipo: "autoplay", plataforma: "android", baja: true }
       ];
+      RESERVAS.forEach(function(r) {
+        r.id = r.tipo + "/" + r.plataforma;
+      });
+      var BAJA = RESERVAS[RESERVAS.length - 1];
       var SENALES = ["stitched-ad", "twitch-stitched", "EXT-X-CUE-OUT", "twitch-maf-ad"];
       var CADUCA_FALLO_MS = 2e4;
       var CADUCA_MAESTRA_MS = 8 * 60 * 1e3;
       var fetchReal = window.fetch.bind(window);
+      var DISPOSITIVO = hexAleatorio(16);
+      var CONSULTA_COPIABLE = [
+        "supported_codecs",
+        "allow_source",
+        "allow_audio_only",
+        "playlist_include_framerate",
+        "fast_bread",
+        "reassignments_supported",
+        "cdm",
+        "transcode_mode",
+        "player_backend"
+      ];
+      function hexAleatorio(bytes) {
+        var b = [];
+        var c = window.crypto;
+        if (c && c.getRandomValues && typeof Uint8Array !== "undefined") {
+          var u = new Uint8Array(bytes);
+          c.getRandomValues(u);
+          for (var i = 0; i < bytes; i++) b.push(u[i]);
+        } else {
+          for (var j = 0; j < bytes; j++) b.push(Math.floor(Math.random() * 256));
+        }
+        return b.map(function(n) {
+          return ("0" + n.toString(16)).slice(-2);
+        }).join("");
+      }
       var XHRReal = window.XMLHttpRequest;
       var cabecerasGql = {};
       var variantes = {};
@@ -262,6 +325,7 @@
           consulta: "",
           fuente: null,
           maestras: {},
+          pendientes: {},
           fallos: {},
           mapa: [],
           costuras: [],
@@ -281,10 +345,7 @@
         });
       }
       function token(canal, reserva) {
-        var cab = { "Client-Id": cabecerasGql["client-id"] || CLIENTE_TV, "Content-Type": "text/plain;charset=UTF-8" };
-        if (cabecerasGql["x-device-id"]) cab["X-Device-Id"] = cabecerasGql["x-device-id"];
-        if (cabecerasGql["authorization"]) cab["Authorization"] = cabecerasGql["authorization"];
-        if (cabecerasGql["client-integrity"]) cab["Client-Integrity"] = cabecerasGql["client-integrity"];
+        var cab = { "Client-Id": cabecerasGql["client-id"] || CLIENTE_TV, "Content-Type": "text/plain;charset=UTF-8", "X-Device-Id": DISPOSITIVO };
         var cuerpo = {
           operationName: "PlaybackAccessToken",
           variables: { isLive: true, login: canal, isVod: false, vodID: "", playerType: reserva.tipo, platform: reserva.plataforma },
@@ -298,22 +359,42 @@
           return t;
         });
       }
-      function maestraDeReserva(canal, reserva) {
-        var guardada = canal.maestras[reserva.tipo];
-        if (guardada && Date.now() - guardada.cuando < CADUCA_MAESTRA_MS) return Promise.resolve(guardada.texto);
-        return token(canal.nombre, reserva).then(function(t) {
-          var params = new URLSearchParams(canal.consulta);
-          params.set("sig", t.signature);
-          params.set("token", t.value);
-          params.set("player_type", reserva.tipo);
-          params.set("platform", reserva.plataforma);
-          params.set("p", String(Math.floor(Math.random() * 1e7)));
-          return textoDe("https://usher.ttvnw.net/api/channel/hls/" + canal.nombre + ".m3u8?" + params.toString());
-        }).then(function(r) {
-          if (r.status !== 200) throw new Error("usher " + r.status);
-          canal.maestras[reserva.tipo] = { texto: r.texto, cuando: Date.now() };
-          return r.texto;
+      function consultaReserva(canal, reserva, t) {
+        var app = new URLSearchParams(canal.consulta);
+        var params = new URLSearchParams();
+        params.set("allow_source", "true");
+        params.set("allow_audio_only", "true");
+        params.set("playlist_include_framerate", "true");
+        params.set("fast_bread", "true");
+        params.set("reassignments_supported", "true");
+        CONSULTA_COPIABLE.forEach(function(k) {
+          if (app.has(k)) params.set(k, app.get(k));
         });
+        params.set("sig", t.signature);
+        params.set("token", t.value);
+        params.set("player_type", reserva.tipo);
+        params.set("platform", reserva.plataforma);
+        params.set("play_session_id", hexAleatorio(16));
+        params.set("p", String(Math.floor(Math.random() * 1e7)));
+        return params.toString();
+      }
+      function maestraDeReserva(canal, reserva) {
+        var guardada = canal.maestras[reserva.id];
+        if (guardada && Date.now() - guardada.cuando < CADUCA_MAESTRA_MS) return Promise.resolve(guardada.texto);
+        if (canal.pendientes[reserva.id]) return canal.pendientes[reserva.id];
+        var pendiente = token(canal.nombre, reserva).then(function(t) {
+          return textoDe("https://usher.ttvnw.net/api/channel/hls/" + canal.nombre + ".m3u8?" + consultaReserva(canal, reserva, t));
+        }).then(function(r) {
+          delete canal.pendientes[reserva.id];
+          if (r.status !== 200) throw new Error("usher " + r.status);
+          canal.maestras[reserva.id] = { texto: r.texto, cuando: Date.now() };
+          return r.texto;
+        }, function(e) {
+          delete canal.pendientes[reserva.id];
+          throw e;
+        });
+        canal.pendientes[reserva.id] = pendiente;
+        return pendiente;
       }
       function variante(maestra, info) {
         var lineas = maestra.replace(/\r/g, "").split("\n");
@@ -344,7 +425,7 @@
           if (!url) throw new Error("sin calidades");
           return textoDe(url).then(function(r) {
             if (r.status !== 200) {
-              delete canal.maestras[reserva.tipo];
+              delete canal.maestras[reserva.id];
               throw new Error("lista " + r.status);
             }
             return r.texto;
@@ -371,17 +452,22 @@
           }
         }
         log("canal", nombre, "\xB7", Object.keys(variantes).length, "listas conocidas");
+        [RESERVAS[0], BAJA].forEach(function(reserva) {
+          maestraDeReserva(canal, reserva).catch(function(e) {
+            log("precarga", reserva.id, "no vale:", e && e.message);
+          });
+        });
         return r;
       }
       function fuentesEnOrden(canal) {
         var lista = RESERVAS.slice();
         if (canal.fijada) {
           lista.sort(function(a, b) {
-            return (b.tipo === canal.fijada) - (a.tipo === canal.fijada);
+            return (b.id === canal.fijada) - (a.id === canal.fijada);
           });
         }
         return lista.filter(function(r) {
-          var f = canal.fallos[r.tipo];
+          var f = canal.fallos[r.id];
           return !f || Date.now() - f > CADUCA_FALLO_MS;
         });
       }
@@ -396,25 +482,30 @@
         }
         function probarReservas(salvo) {
           var cola = fuentesEnOrden(canal).filter(function(r) {
-            return r.tipo !== salvo;
+            return r.id !== salvo;
           });
-          function siguiente() {
-            var reserva = cola.shift();
-            if (!reserva) return Promise.resolve(null);
+          var intentos = cola.map(function(reserva) {
             return listaDeReserva(canal, reserva, info).then(function(texto) {
               if (!sirve(canal, texto) || prueba("soloBajaHasta") && !reserva.baja) {
-                canal.fallos[reserva.tipo] = Date.now();
-                return siguiente();
+                canal.fallos[reserva.id] = Date.now();
+                return null;
               }
-              canal.fijada = reserva.tipo;
-              return { tipo: reserva.tipo, texto };
+              return { tipo: reserva.id, texto };
             }, function(e) {
-              canal.fallos[reserva.tipo] = Date.now();
-              log("reserva", reserva.tipo, "no vale:", e.message);
-              return siguiente();
+              canal.fallos[reserva.id] = Date.now();
+              log("reserva", reserva.id, "no vale:", e.message);
+              return null;
+            });
+          });
+          function siguiente(i) {
+            if (i >= intentos.length) return Promise.resolve(null);
+            return intentos[i].then(function(otra) {
+              if (!otra) return siguiente(i + 1);
+              canal.fijada = otra.tipo;
+              return otra;
             });
           }
-          return siguiente();
+          return siguiente(0);
         }
         function entregar(fuente, texto, status) {
           var salida = componer(canal, fuente, trocear(texto));
@@ -441,7 +532,7 @@
         }
         if (canal.fuente) {
           var reservaActual = RESERVAS.filter(function(r) {
-            return r.tipo === canal.fuente;
+            return r.id === canal.fuente;
           })[0];
           if (reservaActual.baja) {
             return principal().then(function(p) {
@@ -686,7 +777,7 @@
 
   // src/main.js
   if (window.top === window && window.location && window.location.hostname === "samsung.tv.twitch.tv" && !window.__tzTwitch) {
-    window.__tzTwitch = "1.0.0";
+    window.__tzTwitch = "1.0.1";
     installPolyfills();
     installBackShim();
     startAdblock();
@@ -696,5 +787,8 @@
  * Vendored from Riscooo/twitch-sin-anuncios, dist/userScript.js at commit
  * 54d4ee75682e9aa2421e68df68476525d3566f93 (https://github.com/Riscooo/twitch-sin-anuncios).
  * Copyright (c) 2026 Risco. MIT License, see LICENSE. The idea of requesting another player type comes
- * from TwitchAdSolutions (pixeltris, and ryanbr's fork; MIT). Only change here: wrapped in startAdblock().
+ * from TwitchAdSolutions (pixeltris, and ryanbr's fork; MIT). Changed here (twitch-tizenbrew 1.0.1): wrapped in
+ * startAdblock(); backup tokens are requested signed out (no Authorization or Client-Integrity, own random
+ * X-Device-Id) with a fresh usher query, as ryanbr's vaft BackupTokensSignedOut; backups keyed by type/platform,
+ * reordered (site/web, site/ios, popout, mobile_web, embed, autoplay), prewarmed and fetched in parallel.
  */

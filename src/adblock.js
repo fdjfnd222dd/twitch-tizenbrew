@@ -2,7 +2,10 @@
  * Vendored from Riscooo/twitch-sin-anuncios, dist/userScript.js at commit
  * 54d4ee75682e9aa2421e68df68476525d3566f93 (https://github.com/Riscooo/twitch-sin-anuncios).
  * Copyright (c) 2026 Risco. MIT License, see LICENSE. The idea of requesting another player type comes
- * from TwitchAdSolutions (pixeltris, and ryanbr's fork; MIT). Only change here: wrapped in startAdblock().
+ * from TwitchAdSolutions (pixeltris, and ryanbr's fork; MIT). Changed here (twitch-tizenbrew 1.0.1): wrapped in
+ * startAdblock(); backup tokens are requested signed out (no Authorization or Client-Integrity, own random
+ * X-Device-Id) with a fresh usher query, as ryanbr's vaft BackupTokensSignedOut; backups keyed by type/platform,
+ * reordered (site/web, site/ios, popout, mobile_web, embed, autoplay), prewarmed and fetched in parallel.
  */
 export function startAdblock() {
 /*
@@ -13,8 +16,8 @@ export function startAdblock() {
  * (XMLHttpRequest o fetch). Aquí se cogen esas peticiones:
  *   1. La lista maestra (usher.ttvnw.net) se apunta: canal, calidades y a qué lista lleva cada una.
  *   2. Cada lista del directo se mira antes de dársela al reproductor. Si trae anuncios, se pide la misma
- *      emisión con otro tipo de reproductor (popout, site, embed, mobile_web y, en último caso, autoplay, a
- *      360p), que suele venir limpia, y se le da esa. Si ninguna viene limpia, se quitan los trozos de anuncio.
+ *      emisión con otro tipo de reproductor (site web/ios, popout, mobile_web, embed y, en último caso,
+ *      autoplay, a 360p), sin sesión, que suele venir limpia, y se le da esa. Si ninguna viene limpia, se quitan los trozos de anuncio.
  *   3. Para que hls.js no se pierda al cambiar de una a otra, los números de trozo se recolocan por la hora de
  *      cada trozo (PROGRAM-DATE-TIME) y se marca la costura con DISCONTINUITY.
  * La idea de pedir otro tipo de reproductor viene de TwitchAdSolutions (pixeltris, y el fork de ryanbr; MIT).
@@ -30,18 +33,40 @@ export function startAdblock() {
   var CLIENTE_TV = 'ue6666qo983tsx6so1t0vnawi233wa';
   var HASH_TOKEN = 'ed230aa1e33e07eebb8928504583da78a5173989fadfb1ac94be06a04f3cdbe9';
   // Los de calidad original primero; autoplay (360p) solo si los demás también traen anuncios.
+  // Cada reserva se apunta por su id (tipo/plataforma): site/web y site/ios son fuentes distintas.
   var RESERVAS = [
-    { tipo: 'popout', plataforma: 'web' },
     { tipo: 'site', plataforma: 'web' },
-    { tipo: 'embed', plataforma: 'web' },
+    { tipo: 'site', plataforma: 'ios' },
+    { tipo: 'popout', plataforma: 'web' },
     { tipo: 'mobile_web', plataforma: 'web' },
+    { tipo: 'embed', plataforma: 'web' },
     { tipo: 'autoplay', plataforma: 'android', baja: true }
   ];
+  RESERVAS.forEach(function (r) { r.id = r.tipo + '/' + r.plataforma; });
+  var BAJA = RESERVAS[RESERVAS.length - 1];
   var SENALES = ['stitched-ad', 'twitch-stitched', 'EXT-X-CUE-OUT', 'twitch-maf-ad'];
   var CADUCA_FALLO_MS = 20000;
   var CADUCA_MAESTRA_MS = 8 * 60 * 1000;
 
   var fetchReal = window.fetch.bind(window);
+  // Las reservas se piden sin sesión (con sesión traen los mismos anuncios): un X-Device-Id propio, de esta página.
+  var DISPOSITIVO = hexAleatorio(16);
+  // De la consulta de usher de la app solo se copia lo que dice qué puede reproducir la tele, no sus ids.
+  var CONSULTA_COPIABLE = ['supported_codecs', 'allow_source', 'allow_audio_only', 'playlist_include_framerate',
+    'fast_bread', 'reassignments_supported', 'cdm', 'transcode_mode', 'player_backend'];
+
+  function hexAleatorio(bytes) {
+    var b = [];
+    var c = window.crypto;
+    if (c && c.getRandomValues && typeof Uint8Array !== 'undefined') {
+      var u = new Uint8Array(bytes);
+      c.getRandomValues(u);
+      for (var i = 0; i < bytes; i++) b.push(u[i]);
+    } else {
+      for (var j = 0; j < bytes; j++) b.push(Math.floor(Math.random() * 256));
+    }
+    return b.map(function (n) { return ('0' + n.toString(16)).slice(-2); }).join('');
+  }
   var XHRReal = window.XMLHttpRequest;
 
   var cabecerasGql = {};          // las de la propia app (Client-Id, Authorization, X-Device-Id…)
@@ -229,7 +254,7 @@ export function startAdblock() {
 
   function canalNuevo(nombre) {
     return {
-      nombre: nombre, consulta: '', fuente: null, maestras: {}, fallos: {},
+      nombre: nombre, consulta: '', fuente: null, maestras: {}, pendientes: {}, fallos: {},
       mapa: [], costuras: [], costurasViejas: 0, ultimaFuente: null, ultimoSn: -1, ultimaFecha: null, ultimaDur: 2,
       enAnuncio: false
     };
@@ -244,10 +269,8 @@ export function startAdblock() {
   }
 
   function token(canal, reserva) {
-    var cab = { 'Client-Id': cabecerasGql['client-id'] || CLIENTE_TV, 'Content-Type': 'text/plain;charset=UTF-8' };
-    if (cabecerasGql['x-device-id']) cab['X-Device-Id'] = cabecerasGql['x-device-id'];
-    if (cabecerasGql['authorization']) cab['Authorization'] = cabecerasGql['authorization'];
-    if (cabecerasGql['client-integrity']) cab['Client-Integrity'] = cabecerasGql['client-integrity'];
+    // Sin Authorization ni Client-Integrity: con la sesión de la app, la reserva trae los mismos anuncios.
+    var cab = { 'Client-Id': cabecerasGql['client-id'] || CLIENTE_TV, 'Content-Type': 'text/plain;charset=UTF-8', 'X-Device-Id': DISPOSITIVO };
     var cuerpo = {
       operationName: 'PlaybackAccessToken',
       variables: { isLive: true, login: canal, isVod: false, vodID: '', playerType: reserva.tipo, platform: reserva.plataforma },
@@ -262,22 +285,43 @@ export function startAdblock() {
       });
   }
 
+  // Una consulta de usher nueva: lo que la tele sabe reproducir (de la consulta de la app), sin sus ids de sesión.
+  function consultaReserva(canal, reserva, t) {
+    var app = new URLSearchParams(canal.consulta);
+    var params = new URLSearchParams();
+    params.set('allow_source', 'true');
+    params.set('allow_audio_only', 'true');
+    params.set('playlist_include_framerate', 'true');
+    params.set('fast_bread', 'true');
+    params.set('reassignments_supported', 'true');
+    CONSULTA_COPIABLE.forEach(function (k) { if (app.has(k)) params.set(k, app.get(k)); });
+    params.set('sig', t.signature);
+    params.set('token', t.value);
+    params.set('player_type', reserva.tipo);
+    params.set('platform', reserva.plataforma);
+    params.set('play_session_id', hexAleatorio(16));
+    params.set('p', String(Math.floor(Math.random() * 1e7)));
+    return params.toString();
+  }
+
   function maestraDeReserva(canal, reserva) {
-    var guardada = canal.maestras[reserva.tipo];
+    var guardada = canal.maestras[reserva.id];
     if (guardada && Date.now() - guardada.cuando < CADUCA_MAESTRA_MS) return Promise.resolve(guardada.texto);
-    return token(canal.nombre, reserva).then(function (t) {
-      var params = new URLSearchParams(canal.consulta);
-      params.set('sig', t.signature);
-      params.set('token', t.value);
-      params.set('player_type', reserva.tipo);
-      params.set('platform', reserva.plataforma);
-      params.set('p', String(Math.floor(Math.random() * 1e7)));
-      return textoDe('https://usher.ttvnw.net/api/channel/hls/' + canal.nombre + '.m3u8?' + params.toString());
+    // Si ya se está pidiendo (la precarga, o otra lista a la vez), se espera a esa misma petición.
+    if (canal.pendientes[reserva.id]) return canal.pendientes[reserva.id];
+    var pendiente = token(canal.nombre, reserva).then(function (t) {
+      return textoDe('https://usher.ttvnw.net/api/channel/hls/' + canal.nombre + '.m3u8?' + consultaReserva(canal, reserva, t));
     }).then(function (r) {
+      delete canal.pendientes[reserva.id];
       if (r.status !== 200) throw new Error('usher ' + r.status);
-      canal.maestras[reserva.tipo] = { texto: r.texto, cuando: Date.now() };
+      canal.maestras[reserva.id] = { texto: r.texto, cuando: Date.now() };
       return r.texto;
+    }, function (e) {
+      delete canal.pendientes[reserva.id];
+      throw e;
     });
+    canal.pendientes[reserva.id] = pendiente;
+    return pendiente;
   }
 
   function variante(maestra, info) {
@@ -307,7 +351,7 @@ export function startAdblock() {
       if (!url) throw new Error('sin calidades');
       return textoDe(url).then(function (r) {
         if (r.status !== 200) {
-          delete canal.maestras[reserva.tipo];
+          delete canal.maestras[reserva.id];
           throw new Error('lista ' + r.status);
         }
         return r.texto;
@@ -338,16 +382,20 @@ export function startAdblock() {
       }
     }
     log('canal', nombre, '·', Object.keys(variantes).length, 'listas conocidas');
+    // Precarga: la maestra de la primera reserva y la de autoplay, para que al llegar un anuncio solo falte la lista.
+    [RESERVAS[0], BAJA].forEach(function (reserva) {
+      maestraDeReserva(canal, reserva).catch(function (e) { log('precarga', reserva.id, 'no vale:', e && e.message); });
+    });
     return r;
   }
 
   function fuentesEnOrden(canal) {
     var lista = RESERVAS.slice();
     if (canal.fijada) {
-      lista.sort(function (a, b) { return (b.tipo === canal.fijada) - (a.tipo === canal.fijada); });
+      lista.sort(function (a, b) { return (b.id === canal.fijada) - (a.id === canal.fijada); });
     }
     return lista.filter(function (r) {
-      var f = canal.fallos[r.tipo];
+      var f = canal.fallos[r.id];
       return !f || Date.now() - f > CADUCA_FALLO_MS;
     });
   }
@@ -363,25 +411,31 @@ export function startAdblock() {
       });
     }
 
+    // Se piden todas a la vez y vale la primera limpia por orden de la lista (sin esperar a las de detrás).
     function probarReservas(salvo) {
-      var cola = fuentesEnOrden(canal).filter(function (r) { return r.tipo !== salvo; });
-      function siguiente() {
-        var reserva = cola.shift();
-        if (!reserva) return Promise.resolve(null);
+      var cola = fuentesEnOrden(canal).filter(function (r) { return r.id !== salvo; });
+      var intentos = cola.map(function (reserva) {
         return listaDeReserva(canal, reserva, info).then(function (texto) {
           if (!sirve(canal, texto) || (prueba('soloBajaHasta') && !reserva.baja)) {
-            canal.fallos[reserva.tipo] = Date.now();
-            return siguiente();
+            canal.fallos[reserva.id] = Date.now();
+            return null;
           }
-          canal.fijada = reserva.tipo;
-          return { tipo: reserva.tipo, texto: texto };
+          return { tipo: reserva.id, texto: texto };
         }, function (e) {
-          canal.fallos[reserva.tipo] = Date.now();
-          log('reserva', reserva.tipo, 'no vale:', e.message);
-          return siguiente();
+          canal.fallos[reserva.id] = Date.now();
+          log('reserva', reserva.id, 'no vale:', e.message);
+          return null;
+        });
+      });
+      function siguiente(i) {
+        if (i >= intentos.length) return Promise.resolve(null);
+        return intentos[i].then(function (otra) {
+          if (!otra) return siguiente(i + 1);
+          canal.fijada = otra.tipo;
+          return otra;
         });
       }
-      return siguiente();
+      return siguiente(0);
     }
 
     function entregar(fuente, texto, status) {
@@ -407,7 +461,7 @@ export function startAdblock() {
     // Se sigue con la fuente que va bien; solo se cambia cuando trae anuncios. La de 360p, solo mientras la
     // emisión normal los traiga.
     if (canal.fuente) {
-      var reservaActual = RESERVAS.filter(function (r) { return r.tipo === canal.fuente; })[0];
+      var reservaActual = RESERVAS.filter(function (r) { return r.id === canal.fuente; })[0];
       if (reservaActual.baja) {
         return principal().then(function (p) {
           if (p.limpia) { log('vuelve a la emisión normal'); canal.fuente = null; anuncioAcaba(); return entregar('principal', p.r.texto); }
